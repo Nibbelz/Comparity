@@ -8,6 +8,7 @@ import { specsForWcl } from './specmap.js';
 import { buildTimeline } from './analysis/timeline.js';
 import { analyzePlayer, estimateCooldowns, pickRotation, detectOffGcd } from './analysis/analyze.js';
 import { loadNames, resolveNames } from './names.js';
+import { loadSpellData } from './spelldata.js';
 import { indexReportActors } from './characters.js';
 import { remember as rememberReport } from './library.js';
 
@@ -277,6 +278,7 @@ export async function analyzeFight(code, fightId, opts = {}) {
     throw e;
   }
   const globalNames = await loadNames();
+  const spellData = await loadSpellData();
   const details = await getPlayerDetails(code, fight.id);
   const players = playersOfFight(report, details).filter((p) => p.role === 'dps');
   const [dmgTable, deathTable] = await Promise.all([getTable(code, fight.id, 'DamageDone'), getTable(code, fight.id, 'Deaths')]);
@@ -319,7 +321,7 @@ export async function analyzeFight(code, fightId, opts = {}) {
     }
     if (!choice) choice = pickRotation(p.specs, tl, p.spec, globalNames);
     if (!choice) continue;
-    const a = analyzePlayer({ tl, spec: choice.spec, rotation: choice.rotation, cooldowns: cdByClass.get(p.className), offGcd: offGcdByClass.get(p.className), damageDone: damage.get(p.id), globalNames });
+    const a = analyzePlayer({ tl, spec: choice.spec, rotation: choice.rotation, cooldowns: cdByClass.get(p.className), offGcd: offGcdByClass.get(p.className), damageDone: damage.get(p.id), globalNames, deaths: deaths.get(p.id), spellData });
     if (opts.debug) opts.debug(p, { tl, spec: choice.spec, rotation: choice.rotation, cooldowns: cdByClass.get(p.className), offGcd: offGcdByClass.get(p.className) });
     const entry = {
       player: { id: p.id, name: p.name, server: p.server, className: p.className, wclSpec: p.spec },

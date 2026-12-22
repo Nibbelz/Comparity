@@ -1,7 +1,17 @@
 // Wertet eine WoWSims-APL zu einem Zeitpunkt anhand der Log-Zeitleiste aus.
 // Dreiwertige Logik: true / false / null (= aus dem Log nicht bestimmbar).
 import { idKey, mainAction } from '../../public/shared/apl-text.js';
+import { cooldownsWithTalents } from '../spelldata.js';
 import { normName, isAutoAttack, resourceAt, targetsAround, targetHpAt, stacksAt } from './timeline.js';
+
+/** Zeitpunkt, an dem der Zauber fertig gewirkt ist (ab dann läuft die Abklingzeit). */
+const castDone = (c) => c.t + (c.castTime || 0);
+
+const onTarget = (args) => /target/i.test(args.sourceUnit?.type || '');
+
+// Nur nach einem Ausweichen/Parieren nutzbar; das steht nicht verlässlich im Log.
+const REACTIVE_SPELLS = new Set(['mongoosebite', 'overpower', 'counterattack', 'revenge']);
+const STEALTH_AURAS = ['stealth', 'vanish', 'prowl', 'shadowmeld'];
 
 const EXECUTE_SPELLS = new Set(['execute', 'hammerofwrath']);
 
@@ -47,7 +57,8 @@ const SKIP_ACTIONS = new Set([
 /**
  * @param {object} tl Zeitleiste (buildTimeline)
  * @param {object} apl APL-JSON
- * @param {object} opts { nameOf(id)->string|null, cooldowns: Map(normName->sek|0), gcd }
+ * @param {object} opts { nameOf(id)->string|null, cooldowns: Map(normName->sek|0), gcd,
+ *   spells: Zauberdaten der Sim (ID -> Werte), talents: Talente des Spielers (readTalents) }
  */
 export class AplEvaluator {
   constructor(tl, apl, opts) {
@@ -55,6 +66,9 @@ export class AplEvaluator {
     this.apl = apl;
     this.nameOf = opts.nameOf;
     this.cooldowns = opts.cooldowns || new Map();
+    this.spells = opts.spells || {};
+    this.talents = opts.talents || null;
+    this.cdCache = new Map();
     this.offGcd = opts.offGcd || new Set();
     this.gcd = opts.gcd || 1.5;
     this.autos = tl.casts.filter((c) => isAutoAttack(c.name));
@@ -127,13 +141,15 @@ export class AplEvaluator {
         }
       }
     }
+    // Nie ausgelaufen gesehen: Laufzeit aus den Spieldaten
+    if (d === null) d = this.spellData(id)?.dur ?? null;
     this.dotDur.set(k, d);
     return d;
   }
 
   dotRemaining(id, target, t) {
     const tr = this.dotTrack(id, target);
-    if (!tr) return this.dotMaps(id).length ? 0 : null;
+    if (!tr) return id && !id.otherId ? 0 : null;
     const iv = tr.at(t);
     if (!iv) return 0;
     const lastApply = [...iv.applies].filter((x) => x <= t).pop() ?? iv.start;
@@ -146,12 +162,37 @@ export class AplEvaluator {
     const tr = this.dotTrack(id, target);
     if (tr) return Boolean(tr.at(t));
     // Nie auf diesem Ziel gesehen: wenn der Spieler den DoT überhaupt benutzt, ist er hier nicht aktiv.
-    return this.dotMaps(id).length || this.playerCasts(id).length ? false : null;
+    // Eigene Debuffs stehen vollständig im Log: nie gesehen heißt nicht aktiv.
+    return id && !id.otherId ? false : null;
   }
 
   /** Wurde Zauber/Aura im Kampf überhaupt beobachtet (Cast, Buff oder DoT)? */
   seen(id) {
     return Boolean(id) && (this.playerCasts(id).length > 0 || this.auraTracks(id).length > 0 || this.dotMaps(id).length > 0);
+  }
+
+  /** Punkte im Talent laut Log; null = nicht bestimmbar (kein Talent dieser Klasse oder keine Talentdaten). */
+  talentRank(id) {
+    const T = this.talents;
+    if (!T || id?.spellId == null) return null;
+    if (T.ranks.has(id.spellId)) return T.ranks.get(id.spellId);
+    return T.complete && T.classTalents.has(id.spellId) ? 0 : null;
+  }
+
+  /**
+   * Buffs sind mit den Pull-Buffs vollständig: nie gesehen heißt nie aktiv. Ausnahmen: Totem-Effekte und Zauber,
+   * die der Spieler wirkt, deren Effekt im Log aber anders heißt.
+   */
+  neverSeen(id) {
+    return Boolean(id && !id.otherId && this.tl.combatant?.auras && !/totem/.test(this.key(id) || '') && !this.playerCasts(id).length);
+  }
+
+  /** Stapel eines Debuffs auf dem Ziel, von beliebiger Quelle. */
+  targetStacks(id, target, t) {
+    const all = this.tl.targetAuras;
+    const tracks = all?.get(this.key(id))?.get(target) || [this.dotTrack(id, target)].filter(Boolean);
+    if (!tracks.length) return all?.size ? 0 : null;
+    return Math.max(...tracks.map((tr) => stacksAt(tr.at(t), t)));
   }
 
   /** Debuff auf einem Ziel von beliebiger Quelle. Gibt { active, remaining } oder null (nie gesehen). */
@@ -199,12 +240,65 @@ export class AplEvaluator {
     return last;
   }
 
+  /** Spieldaten des Zaubers, bevorzugt für den Rang, den der Spieler wirklich benutzt. */
+  spellData(id) {
+    if (!id) return null;
+    for (const c of this.playerCasts(id)) if (this.spells[c.id]) return this.spells[c.id];
+    return (id.spellId != null && this.spells[id.spellId]) || null;
+  }
+
+  /**
+   * Abklingzeit aus den Spieldaten inklusive Talenten: { own, shared, cat } oder null (keine Daten).
+   * Wirkt der Spieler den Zauber regelmäßig schneller (z. B. durch einen Gegenstand), gilt der beobachtete Wert.
+   * Einzelne schnellere Casts (z. B. nach Kälteeinbruch) ändern nichts.
+   */
+  gameCooldown(id) {
+    const k = this.key(id);
+    if (this.cdCache.has(k)) return this.cdCache.get(k);
+    const data = this.spellData(id);
+    let cd = null;
+    if (data) {
+      cd = cooldownsWithTalents(data, this.talents);
+      const done = this.playerCasts(id).map(castDone);
+      const gaps = done.slice(1).map((t, i) => t - done[i]);
+      const full = Math.max(cd.own, cd.shared);
+      const fast = gaps.filter((g) => g < full - 0.6);
+      if (fast.length >= 2 && fast.length >= gaps.length * 0.3) {
+        const seen = Math.min(...fast);
+        cd = { own: Math.min(cd.own, seen), shared: Math.min(cd.shared, seen), cat: cd.cat, observed: true };
+      }
+    }
+    this.cdCache.set(k, cd);
+    return cd;
+  }
+
   cooldownOf(id) {
+    const cd = this.gameCooldown(id);
+    if (cd) return Math.max(cd.own, cd.shared);
     const k = this.key(id);
     return this.cooldowns.has(k) ? this.cooldowns.get(k) : null;
   }
 
+  /** Restliche Abklingzeit aus den Spieldaten; gemeinsame Abklingzeiten (z. B. Schocks) zählen mit. null = keine Daten */
+  gameTimeToReady(id, t) {
+    const cd = this.gameCooldown(id);
+    if (!cd) return null;
+    let rest = 0;
+    const last = this.lastCastBefore(id, t);
+    if (last) rest = Math.max(cd.own, cd.shared) - (t - castDone(last));
+    if (cd.shared && cd.cat) {
+      for (const c of this.tl.casts) {
+        if (c.t >= t - 1e-6) break;
+        const d = this.spells[c.id];
+        if (d?.shared && d.cat === cd.cat) rest = Math.max(rest, cooldownsWithTalents(d, this.talents).shared - (t - castDone(c)));
+      }
+    }
+    return Math.max(0, rest);
+  }
+
   spellReady(id, t) {
+    const rest = this.gameTimeToReady(id, t);
+    if (rest !== null) return rest <= 0.3;
     const last = this.lastCastBefore(id, t);
     if (!last) return true;
     // DoTs haben in Classic keine Abklingzeit; seltene Casts würden sonst eine falsche Abklingzeit vortäuschen.
@@ -215,6 +309,8 @@ export class AplEvaluator {
   }
 
   spellTimeToReady(id, t) {
+    const rest = this.gameTimeToReady(id, t);
+    if (rest !== null) return rest;
     const last = this.lastCastBefore(id, t);
     if (!last) return 0;
     const cd = this.cooldownOf(id);
@@ -267,12 +363,23 @@ export class AplEvaluator {
     return hp == null ? null : hp < 0.2;
   }
 
+  /** Verstohlen zum Zeitpunkt t (oder gerade eben daraus gewechselt)? */
+  stealthed(t) {
+    return STEALTH_AURAS.some((n) => (this.tl.auraByName.get(n) || []).some((tr) => tr.at(t)));
+  }
+
   isOffGcd(id) {
     return this.offGcd.has(this.key(id));
   }
 
   value(v, ctx, depth = 0) {
+    const before = ctx.unknown ? [...ctx.unknown] : null;
     const r = this.value0(v, ctx, depth);
+    // Steht das Ergebnis trotz unbekannter Teile fest, sind diese Teile kein Grund für „nicht prüfbar“.
+    if (r !== null && before && ctx.unknown.size > before.length) {
+      ctx.unknown.clear();
+      before.forEach((x) => ctx.unknown.add(x));
+    }
     if (r === null && v && typeof v === 'object') {
       const k = Object.keys(v)[0];
       if (!['and', 'or', 'not', 'cmp', 'math', 'max', 'min', 'variableRef'].includes(k) && ctx.unknown) {
@@ -341,6 +448,11 @@ export class AplEvaluator {
       case 'currentEnergy': { const r = resourceAt(tl, 3, t); return r ? r.amount : null; }
       case 'maxEnergy': { const r = resourceAt(tl, 3, t); return r ? r.max : null; }
       case 'currentComboPoints': { const r = resourceAt(tl, 4, t); return r ? r.amount : null; }
+      case 'currentHealth': {
+        let last = null;
+        for (const h of tl.health) { if (h.t > t) break; last = h; }
+        return last?.amount ?? null;
+      }
       case 'currentHealthPercent': {
         let last = null;
         for (const h of tl.health) { if (h.t > t) break; last = h; }
@@ -367,14 +479,19 @@ export class AplEvaluator {
         return r === null ? null : !r;
       }
       case 'auraNumStacks': {
+        if (onTarget(args)) return this.targetStacks(args.auraId, this.currentTarget(ctx), t);
         const tracks = this.auraTracks(args.auraId);
-        if (!tracks.length) return null;
+        if (!tracks.length) return this.neverSeen(args.auraId) ? 0 : null;
         for (const tr of tracks) { const iv = tr.at(t); if (iv) return stacksAt(iv, t); }
         return 0;
       }
       case 'auraRemainingTime': {
+        if (onTarget(args)) {
+          const target = this.currentTarget(ctx);
+          return this.targetAura(args.auraId, target, t)?.remaining ?? this.dotRemaining(args.auraId, target, t);
+        }
         const tracks = this.auraTracks(args.auraId);
-        if (!tracks.length) return null;
+        if (!tracks.length) return this.neverSeen(args.auraId) ? 0 : null;
         for (const tr of tracks) { const iv = tr.at(t); if (iv) return iv.end - t; }
         return 0;
       }
@@ -390,9 +507,14 @@ export class AplEvaluator {
       case 'spellCanCast': return this.spellReady(args.spellId, t);
       case 'spellTimeToReady': return this.spellTimeToReady(args.spellId, t);
       case 'selectedConjured': return this.playerCasts(args.conjuredId).length > 0;
-      case 'auraIsKnown': return this.seen(args.auraId) ? true : null;
+      case 'auraIsKnown': {
+        if (this.seen(args.auraId) || this.tl.targetAuras?.has(this.key(args.auraId))) return true;
+        const rank = this.talentRank(args.auraId);
+        if (rank !== null) return rank > 0;
+        return this.neverSeen(args.auraId) ? false : null;
+      }
       case 'spellFullCooldown': return this.cooldownOf(args.spellId);
-      case 'spellCurrentCost': { const c = this.costOf(args.spellId); return c ? c.amount : null; }
+      case 'spellCurrentCost': { const c = this.costOf(args.spellId); return c ? c.amount : this.spellData(args.spellId)?.cost?.[1] ?? null; }
       case 'spellGcdHastedDuration': return this.gcd;
       case 'spellCastTime': {
         const cs = this.playerCasts(args.spellId);
@@ -402,11 +524,13 @@ export class AplEvaluator {
       }
       case 'dotBaseDuration': return this.dotDuration(args.spellId);
       case 'talentIsKnown': {
-        // Talente stehen nicht im Log. Gesehen = bekannt; ein aktiver Talentzauber, der nie benutzt wurde, gilt als nicht geskillt.
+        const rank = this.talentRank(args.talentId);
+        if (rank !== null) return rank >= Math.max(1, args.talentId?.rank || 1);
+        // Ohne Talentdaten: Gesehen = bekannt; ein aktiver Talentzauber, der nie benutzt wurde, gilt als nicht geskillt.
         if (this.seen(args.talentId)) return true;
         return this.aplActionKeys.has(this.key(args.talentId)) ? false : null;
       }
-      case 'talentRank': return this.seen(args.talentId) ? null : 0;
+      case 'talentRank': return this.talentRank(args.talentId) ?? (this.seen(args.talentId) ? null : 0);
       // Sim-Einstellungen, die das Log nicht kennt: Standardannahmen.
       case 'activeItemSwapSet': return !args.swapSet || args.swapSet === 'Main';
       case 'actionGroupUsed': return (this.groups.get(args.name) || []).length > 0;
@@ -418,6 +542,11 @@ export class AplEvaluator {
       case 'inputDelay': return 0.1;
       case 'targetIsBleedImmune': return false;
       case 'timeUntilTargetDies': return Math.max(0, tl.duration - t);
+      case 'autoTimeSinceLast': {
+        let last = null;
+        for (const c of this.autos) { if (c.t > t) break; last = c; }
+        return last ? t - last.t : null;
+      }
       case 'autoTimeToNext': {
         const next = this.autos.find((c) => c.t > t + 1e-6);
         return next ? next.t - t : null;
@@ -470,15 +599,19 @@ export class AplEvaluator {
         if (!id || id.itemId != null || id.otherId) return { kind: 'skip' };
         if (this.isOffGcd(id) && !ctx.offGcd) return { kind: 'skip' };
         if (this.known(id) === false) return { kind: 'skip' };
-        const usable = this.executeUsable(id, ctx);
+        // Was der Spieler gerade wirkt, war offensichtlich möglich.
+        const casting = this.key(id) === ctx.actualKey;
+        if (!casting && this.spellData(id)?.stealth && !this.stealthed(ctx.t)) return { kind: 'skip' };
+        const usable = casting ? true : this.executeUsable(id, ctx);
         if (usable === false) return { kind: 'skip' };
         if (usable === null) sure = false;
-        const ready = this.spellReady(id, ctx.t);
+        const ready = casting ? true : this.spellReady(id, ctx.t);
+        if (!casting && REACTIVE_SPELLS.has(this.key(id))) { sure = false; ctx.unknown?.add('reaktiv'); }
         if (ready === false) return { kind: 'skip' };
         // DoT ohne eigene Prüfung in der Zeile: läuft er noch, wird er nicht erneut gewirkt.
         if (this.dotMaps(id).length && this.dotActive(id, this.currentTarget(ctx), ctx.t) === true
           && (this.dotRemaining(id, this.currentTarget(ctx), ctx.t) ?? 0) > this.gcd) return { kind: 'skip' };
-        const afford = this.affordable(id, ctx.t);
+        const afford = casting ? true : this.affordable(id, ctx.t);
         if (afford === false) return { kind: 'skip' };
         if (ready === null || afford === null) {
           sure = false;
@@ -598,6 +731,8 @@ export class AplEvaluator {
       }
       case 'sequence':
       case 'strictSequence': {
+        // Eine feste Folge startet nur, wenn alle Schritte bereit sind.
+        if (type === 'strictSequence' && !this.strictSequencePossible(args.actions || [], ctx)) return;
         // Der Fortschritt einer Sequenz ist im Log nicht sichtbar: jeder Schritt ist ein unsicherer Kandidat.
         if (ctx.unknown) ctx.unknown.add('sequence');
         for (const a of args.actions || []) yield* this.candidates(a, ctx, depth + 1, false);
@@ -614,6 +749,14 @@ export class AplEvaluator {
     }
   }
 
+  /** Kann eine feste Folge jetzt starten oder schon laufen (ein Schritt vor höchstens 5 s gewirkt)? */
+  strictSequencePossible(actions, ctx) {
+    const ids = actions.map((a) => mainAction(a)).filter((m) => ['castSpell', 'channelSpell'].includes(m.type) && m.args.spellId?.spellId != null).map((m) => m.args.spellId);
+    const running = ids.some((id) => { const last = this.lastCastBefore(id, ctx.t); return last && ctx.t - last.t <= 5; });
+    if (running || ids.some((id) => this.key(id) === ctx.actualKey)) return true;
+    return !ids.some((id) => this.known(id) === false || this.spellReady(id, ctx.t) === false);
+  }
+
   /** Große Abklingzeit (≥ 60 s oder nur einmal im Kampf benutzt)? */
   isMajorCooldown(id) {
     if (this.dotMaps(id).length) return false;
@@ -623,7 +766,7 @@ export class AplEvaluator {
   }
 
   decideGcd(cast, actualKey, unknownSet) {
-    const ctx = { t: cast.t, target: cast.target, unknown: unknownSet };
+    const ctx = { t: cast.t, target: cast.target, unknown: unknownSet, actualKey };
     const held = [];
     if (!this.openMiss) this.openMiss = new Set();
     this.openMiss.delete(actualKey);
@@ -658,6 +801,8 @@ export class AplEvaluator {
         unsure = true;
       }
     }
+    // Keine Zeile traf sicher zu, z. B. weil die Rotation hier Energie sammelt. Zählt nicht als Fehler.
+    if (!unsure) { ctx.unknown?.add('keine Zeile'); return { status: 'unklar', expected: null, row: null, unsure: true, reason: 'Rotation sah hier keinen Cast vor (z. B. Energie sammeln)' }; }
     return { status: 'unklar', expected: null, row: null, unsure: true };
   }
 }

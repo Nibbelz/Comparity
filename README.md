@@ -64,6 +64,7 @@ in `cache/best/`). Ist das Kontingent leer, zeigt sie eine Meldung mit der Warte
 |---|---|
 | Lokale WoWSims-Instanz (`/forever/` wird durchgereicht) | Die APL selbst, genau so, wie deine Sim sie rechnet. Maßgeblich für die Prüfung. |
 | Namensdatenbank der Sim (`assets/database/db.json`) | Echte Zauber- und Gegenstandsnamen |
+| GitHub `wowsims/forever` (`spell_store_inputs.json`) | Abklingzeiten, GCD, Laufzeiten, Kosten und Talente |
 | GitHub `wowsims/forever` (`.siml`, `.apl.json`, `.build.json`) | Kommentare, siml-Text, Hinweis, wenn GitHub eine neuere Fassung hat |
 
 Die Daten liegen in `data/`. Warcraft-Logs-Antworten werden in `cache/` gespeichert, damit Berichte nur
@@ -73,12 +74,12 @@ einmal API-Punkte kosten.
 
 Für jeden Cast eines Spielers wird die Prioritätsliste von oben durchgegangen, mit dem Zustand aus dem Log
 zu diesem Zeitpunkt: Mana/Wut/Energie/Kombopunkte, Buffs und Stapel, DoTs auf dem Ziel, Anzahl Ziele,
-Restzeit des Kampfes, Zielleben (Ausführungsphase) und aus den Logs geschätzte Abklingzeiten.
+Restzeit des Kampfes, Zielleben (Ausführungsphase), Buffs vom Pull, Talente und Abklingzeiten.
 
 - **richtig**: die erste zutreffende Zeile ist der gewirkte Zauber.
 - **Abweichung**: eine andere Zeile war sicher dran.
-- **nicht prüfbar**: davor stand eine Bedingung, die das Log nicht hergibt (z. B. Treffer-Cap, Talente,
-  Abstand, Sequenzen). Diese Casts zählen nicht in die Rotationstreue.
+- **nicht prüfbar**: davor stand eine Bedingung, die das Log nicht hergibt (z. B. Treffer-Cap,
+  Abstand, Sequenzen), oder die Rotation hätte hier gewartet (z. B. Energie gesammelt). Diese Casts zählen nicht in die Rotationstreue.
 - **außerhalb**: Zauber, die in der Rotation nicht vorkommen (z. B. Defensives).
 
 Tränke, Runen und Gegenstände sind nicht Teil des GCD-Abgleichs, werden aber als Verbrauchsgüter gezählt.
@@ -96,7 +97,11 @@ Weitere Regeln, damit echte Logs fair gewertet werden:
 - **Ziele**: Als Mehrzielkampf zählt nur, wer um den Cast herum mehrere wichtige Ziele (≥ 5 % des
   Schadens auf das Hauptziel) direkt getroffen hat.
 - **Sim-Einstellungen**, die im Log nicht stehen, werden angenommen: kein Waffenwechsel, Nahkampfabstand,
-  hinter dem Ziel, zugewiesener Fluch = meistgewirkter Fluch, Talente = im Kampf benutzte Zauber.
+  hinter dem Ziel, zugewiesener Fluch = meistgewirkter Fluch.
+- **Aktivzeit**: zählt nur die Zeit am Leben. Fähigkeiten ohne GCD zählen nicht mit.
+- **Abklingzeiten, GCD und Laufzeiten** kommen aus den Spieldaten von WoWSims (`data/spell-data.json`), mit den Talenten
+  des Spielers verrechnet. Gemeinsame Abklingzeiten (z. B. Schocks) werden beachtet. Fehlt ein Zauber, wird aus dem Log geschätzt.
+- **Kombopunkte** nennt das Log nur bei Finishern; dazwischen werden sie aus Gewinn und Verbrauch mitgerechnet.
 
 ## Warcraft-Logs-API und Opt-in
 

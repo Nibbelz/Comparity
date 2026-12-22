@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { config } from './config.js';
 import { DPS_SPECS } from './specmap.js';
+import { SPELL_STORE_PATH, saveSpellData } from './spelldata.js';
 
 const UA = { 'user-agent': 'comparity-local-app', accept: 'application/vnd.github+json' };
 
@@ -34,6 +35,11 @@ export async function fetchGithubSources() {
   for (const p of wanted) {
     files[p] = await getText(`https://raw.githubusercontent.com/${repo}/${sha}/${p}`);
   }
+  // Abklingzeiten, Laufzeiten und Talente aus demselben Stand
+  const store = await fetch(`https://raw.githubusercontent.com/${repo}/${sha}/${SPELL_STORE_PATH}`, { headers: { 'user-agent': UA['user-agent'] } });
+  if (!store.ok) throw new Error(`GitHub ${store.status} für ${SPELL_STORE_PATH}`);
+  await saveSpellData(Buffer.from(await store.arrayBuffer()), { commit: sha });
+
   const result = {
     fetchedAt: new Date().toISOString(),
     commit: sha,

@@ -51,7 +51,7 @@ export function renderCastList(el, entries) {
   };
   const expected = (c) => (c.status === 'ok' || c.status === 'außerhalb'
     ? '<span class="muted">–</span>'
-    : c.expected ? esc(c.expected) : `<span class="muted small">${c.status === 'abweichung' ? esc(c.reason || 'Bedingung nicht erfüllt') : '?'}</span>`);
+    : c.expected ? esc(c.expected) : `<span class="muted small">${c.status === 'abweichung' ? esc(c.reason || 'Bedingung nicht erfüllt') : esc(c.reason || '?')}</span>`);
   const status = (c) => `<td class="st-${c.status}">${STATUS_DE[c.status]}${c.status === 'ok' && c.unsure ? ' <span class="muted small">(vermutlich)</span>' : ''}${c.offGcd ? ' <span class="muted small">· ohne GCD</span>' : ''}${c.held?.length ? `<div class="muted small">${esc(c.held.join(', '))} zurückgehalten</div>` : ''}</td>`;
 
   function draw() {

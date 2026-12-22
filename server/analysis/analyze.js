@@ -1,6 +1,7 @@
 // Kennzahlen und Rotationsabgleich für einen Spieler in einem Kampf.
 import { normName, isAutoAttack } from './timeline.js';
 import { AplEvaluator, aplSpellIds, aplAuraRefs } from './apl-eval.js';
+import { readTalents } from '../spelldata.js';
 import { idKey } from '../../public/shared/apl-text.js';
 
 const CONSUMABLE_RE = /potion|rune|thistle tea|elixir|flask|healthstone|mana ruby|mana citrine|mana jade|mana agate|sapper|dynamite|bomb/i;
@@ -115,26 +116,57 @@ export function pickRotation(specs, tl, wclSpec, globalNames) {
   return best;
 }
 
-function activeTime(tl, gcd) {
+/** Zeitabschnitte, in denen der Spieler tot war: vom Tod bis zum ersten eigenen Cast danach oder bis Kampfende. */
+export function deadIntervals(tl, deaths = []) {
+  const out = [];
+  for (const { t } of [...deaths].sort((a, b) => a.t - b.t)) {
+    if (t < 0 || t >= tl.duration || (out.length && t < out.at(-1)[1])) continue;
+    const back = tl.casts.find((c) => c.t > t + 0.5);
+    out.push([t, back ? back.t : tl.duration]);
+  }
+  return out;
+}
+
+const overlap = (a, b, list) => list.reduce((s, [x, y]) => s + Math.max(0, Math.min(b, y) - Math.max(a, x)), 0);
+
+/** Ergänzt die GCD-freien Fähigkeiten um das, was die Spieldaten sicher wissen. */
+function offGcdFor(tl, base, spells) {
+  const off = new Set(base);
+  const onGcd = new Map();
+  for (const c of tl.casts) {
+    const d = spells[c.id];
+    if (d && c.name) onGcd.set(normName(c.name), onGcd.get(normName(c.name)) || d.gcd > 0);
+  }
+  for (const [k, on] of onGcd) if (on) off.delete(k); else off.add(k);
+  return off;
+}
+
+/** Anteil der Lebenszeit, in dem gewirkt wurde oder der GCD lief. Fähigkeiten ohne GCD zählen nicht. */
+function activeTime(tl, gcd, offGcd, spells, dead, alive) {
   const iv = tl.casts
-    .filter((c) => !isAutoAttack(c.name) && !CONSUMABLE_RE.test(c.name || ''))
-    .map((c) => [c.t, Math.max(c.end, c.t + gcd)])
+    .filter((c) => !isAutoAttack(c.name) && !CONSUMABLE_RE.test(c.name || '') && !offGcd.has(normName(c.name)))
+    .map((c) => [c.t, Math.min(tl.duration, Math.max(c.end, c.t + (spells[c.id]?.gcd || gcd)))])
     .sort((a, b) => a[0] - b[0]);
   let sum = 0;
   let cur = null;
   for (const [s, e] of iv) {
-    if (!cur || s > cur[1]) { if (cur) sum += cur[1] - cur[0]; cur = [s, e]; } else cur[1] = Math.max(cur[1], e);
+    if (!cur || s > cur[1]) { if (cur) sum += cur[1] - cur[0] - overlap(...cur, dead); cur = [s, e]; } else cur[1] = Math.max(cur[1], e);
   }
-  if (cur) sum += Math.min(cur[1], tl.duration) - cur[0];
-  return Math.min(1, sum / tl.duration);
+  if (cur) sum += cur[1] - cur[0] - overlap(...cur, dead);
+  return Math.max(0, Math.min(1, sum / alive));
 }
 
 /**
  * @returns Analyseergebnis eines Spielers
  */
-export function analyzePlayer({ tl, spec, rotation, cooldowns, offGcd, damageDone, globalNames }) {
+export function analyzePlayer({ tl, spec, rotation, cooldowns, offGcd: classOffGcd, damageDone, globalNames, deaths = [], spellData = null }) {
+  const spells = spellData?.spells || {};
+  const talents = readTalents(tl.combatant?.talentTree, spec.wclClass || spec.className, spellData);
+  const offGcd = offGcdFor(tl, classOffGcd || detectOffGcd([tl], spec.gcd), spells);
+  const dead = deadIntervals(tl, deaths);
+  const alive = Math.max(1, tl.duration - overlap(0, tl.duration, dead));
   const nameOf = makeNameOf(rotation, tl.abilityNames, globalNames);
-  const ev = new AplEvaluator(tl, rotation.apl, { nameOf, cooldowns, offGcd: offGcd || detectOffGcd([tl], spec.gcd), gcd: spec.gcd });
+  const ev = new AplEvaluator(tl, rotation.apl, { nameOf, cooldowns, offGcd, gcd: spec.gcd, spells, talents });
   const minutes = tl.duration / 60;
 
   // Rotationsabgleich
@@ -151,7 +183,7 @@ export function analyzePlayer({ tl, spec, rotation, cooldowns, offGcd, damageDon
     if (isAutoAttack(c.name)) continue;
     const k = normName(c.name) || 'id' + c.id;
     const h = heldMap.get(k);
-    if (h && h.since != null) { h.seconds += c.t - h.since; h.since = null; }
+    if (h && h.since != null) { h.seconds += c.t - h.since - overlap(h.since, c.t, dead); h.since = null; }
     if (!aplKeys.has(k)) { outside++; decisions.push({ t: c.t, cast: c.name || `Zauber ${c.id}`, castId: c.id, status: 'außerhalb' }); continue; }
     const d = ev.decide(c);
     const missed = [...(d.held || [])];
@@ -184,7 +216,7 @@ export function analyzePlayer({ tl, spec, rotation, cooldowns, offGcd, damageDon
       rankNote,
     });
   }
-  for (const e of heldMap.values()) if (e.since != null) { e.seconds += tl.duration - e.since; e.since = null; }
+  for (const e of heldMap.values()) if (e.since != null) { e.seconds += tl.duration - e.since - overlap(e.since, tl.duration, dead); e.since = null; }
   // Zurückgehaltene große Abklingzeiten und versäumte Zauber (Zeit, bis sie nachgeholt wurden)
   const heldCooldowns = [...heldMap.values()].filter((e) => e.kind === 'cd' && e.seconds >= 3)
     .map(({ name, seconds, episodes }) => ({ name, seconds, episodes })).sort((a, b) => b.seconds - a.seconds);
@@ -253,7 +285,9 @@ export function analyzePlayer({ tl, spec, rotation, cooldowns, offGcd, damageDon
     duration: tl.duration,
     damage,
     dps: damage / tl.duration,
-    activeTime: activeTime(tl, spec.gcd),
+    aliveTime: alive,
+    activeTime: activeTime(tl, spec.gcd, offGcd, spells, dead, alive),
+    talentsKnown: Boolean(talents?.complete),
     rotationScore: judged ? ok / judged : null,
     counts: { ok, abweichung: bad, unklar: unclear, außerhalb: outside },
     rowHits,

@@ -1,9 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { buildTimeline, normName } from '../server/analysis/timeline.js';
-import { analyzePlayer, estimateCooldowns, detectOffGcd } from '../server/analysis/analyze.js';
-import { parseConst } from '../server/analysis/apl-eval.js';
+import { buildTimeline, normName, resourceAt } from '../server/analysis/timeline.js';
+import { analyzePlayer, estimateCooldowns, detectOffGcd, deadIntervals } from '../server/analysis/analyze.js';
+import { AplEvaluator, parseConst } from '../server/analysis/apl-eval.js';
+import { readTalents, cooldownsWithTalents } from '../server/spelldata.js';
 import { actionToText } from '../public/shared/apl-text.js';
 import { parseSiml, simlRowRefs, slugToName } from '../server/siml.js';
 
@@ -104,4 +105,68 @@ test('Rang-Zusätze werden ignoriert, GCD-freie Fähigkeiten erkannt', () => {
   assert.ok(off.has('quickshot'));
   assert.ok(!off.has('bloodthirst'));
   assert.ok(!off.has('whirlwind'));
+});
+
+// ---- Pull-Buffs, Tod, Spieldaten ----
+const spellData = JSON.parse(fs.readFileSync(new URL('../data/spell-data.json', import.meta.url), 'utf8'));
+const fight60 = { startTime: ms(0), endTime: ms(60) };
+const evalWith = (tl, opts = {}) => new AplEvaluator(tl, { priorityList: [] }, { nameOf: (id) => tl.abilityNames.get(id.spellId) || null, spells: spellData.spells, ...opts });
+
+test('Buffs vom Pull gelten als aktiv, auch wenn das Log sie nie wieder erwähnt', () => {
+  const events = [
+    { timestamp: ms(0), type: 'combatantinfo', sourceID: P, auras: [{ ability: 501, name: 'Elixir', stacks: 1 }, { ability: 502, name: 'Kurz', stacks: 3 }] },
+    { timestamp: ms(20), type: 'removebuff', sourceID: P, targetID: P, abilityGameID: 502 },
+  ];
+  const tl = buildTimeline({ events, fight: fight60, playerId: P, abilityNames: new Map() });
+  const ev = evalWith(tl);
+  const active = (id, t) => ev.value({ auraIsActive: { auraId: { spellId: id } } }, { t });
+  assert.equal(active(501, 59), true);
+  assert.equal(active(502, 10), true);
+  assert.equal(active(502, 30), false);
+  assert.equal(ev.value({ auraNumStacks: { auraId: { spellId: 502 } } }, { t: 10 }), 3);
+  assert.equal(ev.value({ auraNumStacks: { auraId: { spellId: 999 } } }, { t: 10 }), 0, 'nie gesehen = nie aktiv');
+});
+
+test('Aktivzeit zählt nur die Zeit am Leben und keine Fähigkeiten ohne GCD', () => {
+  const { spec, rotation } = balanceRotation();
+  const events = [];
+  for (let t = 0; t < 30; t += 1.5) events.push(...castEv(t, WRATH));
+  const tl = buildTimeline({ events, fight: fight60, playerId: P, abilityNames: names });
+  const run = (deaths) => analyzePlayer({ tl, spec, rotation, cooldowns: new Map(), damageDone: 1, deaths });
+  assert.ok(Math.abs(run([]).activeTime - 0.5) < 0.01);
+  const dead = run([{ t: 30 }]);
+  assert.ok(dead.activeTime > 0.98, 'nach dem Tod läuft die Uhr nicht weiter');
+  assert.equal(dead.aliveTime, 30);
+  assert.deepEqual(deadIntervals(tl, [{ t: 10 }]), [[10, 12]], 'wiederbelebt: tot bis zum nächsten Cast');
+});
+
+test('Kombopunkte werden aus Gewinn und Verbrauch mitgerechnet', () => {
+  const gain = (t, n) => ({ timestamp: ms(t), type: 'resourcechange', sourceID: P, targetID: P, abilityGameID: 1, resourceChange: n, resourceChangeType: 4 });
+  const events = [gain(1, 2), gain(3, 2), gain(5, 2),
+    { timestamp: ms(7), type: 'cast', sourceID: P, targetID: BOSS, abilityGameID: 2, resourceActor: 1, classResources: [{ type: 4, amount: 5, max: 5, cost: 5 }] },
+    { timestamp: ms(7.01), type: 'resourcechange', sourceID: P, targetID: P, abilityGameID: 3, resourceChange: 1, resourceChangeType: 4 }];
+  const tl = buildTimeline({ events, fight: fight60, playerId: P, abilityNames: new Map() });
+  const cp = (t) => resourceAt(tl, 4, t)?.amount ?? 0;
+  assert.equal(cp(1), 0, 'der Cast selbst sieht den Stand davor');
+  assert.equal(cp(2), 2);
+  assert.equal(cp(6), 5, 'höchstens 5');
+  assert.equal(cp(7), 5);
+  assert.equal(cp(8), 1, 'nach dem Finisher nur der neue Punkt');
+});
+
+test('Talente und Abklingzeiten aus den Spieldaten', () => {
+  // Erdschock Rang 7: 6 s, mit 5/5 Reverberation 5 s
+  const [def] = Object.entries(spellData.talents.shaman).find(([, d]) => d[0] === 16040);
+  const T = readTalents([{ id: Number(def) - 4801, rank: 5 }], 'Shaman', spellData);
+  assert.equal(T.ranks.get(16040), 5);
+  assert.equal(cooldownsWithTalents(spellData.spells[10414], null).shared, 6);
+  assert.equal(cooldownsWithTalents(spellData.spells[10414], T).shared, 5);
+  // Unbekannte Talent-ID: Fehlendes gilt dann als unbekannt, nicht als „nicht geskillt“
+  assert.equal(readTalents([{ id: 1, rank: 1 }], 'Shaman', spellData).complete, false);
+  // Flammenschock und Erdschock teilen sich die Abklingzeit
+  const FS = 29228; const ES = 10414;
+  const tl = buildTimeline({ events: castEv(10, FS), fight: fight60, playerId: P, abilityNames: new Map([[FS, 'Flame Shock'], [ES, 'Earth Shock']]) });
+  const ev = evalWith(tl);
+  assert.equal(ev.spellReady({ spellId: ES }, 13), false);
+  assert.equal(ev.spellReady({ spellId: ES }, 16.1), true);
 });

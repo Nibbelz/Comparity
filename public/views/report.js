@@ -257,9 +257,9 @@ export async function renderPlayer(view, code, fightId, playerId, params) {
       <div class="spacer"></div>
       <div class="cards">
         <div class="card"><div class="label">DPS</div><div class="value">${fmt.num(p.dps)}</div><div class="sub">${fmt.num(p.damage)} Schaden</div></div>
-        <div class="card"><div class="label">Aktivzeit</div><div class="value" style="color:${scoreColor(p.activeTime)}">${fmt.pct(p.activeTime)}</div><div class="sub">Anteil des Kampfes mit Cast oder GCD</div></div>
+        <div class="card"><div class="label">Aktivzeit</div><div class="value" style="color:${scoreColor(p.activeTime)}">${fmt.pct(p.activeTime)}</div><div class="sub">${p.deaths.length ? `der ${fmt.dur(p.aliveTime)} am Leben` : 'Anteil des Kampfes'} mit Cast oder GCD</div></div>
         <div class="card"><div class="label">Rotationstreue</div><div class="value" style="color:${scoreColor(p.rotationScore)}">${fmt.pct(p.rotationScore)}</div><div class="sub">${p.counts.ok} richtig · ${p.counts.abweichung} abweichend</div></div>
-        <div class="card"><div class="label">Nicht prüfbar</div><div class="value">${p.counts.unklar}</div><div class="sub">Casts, bei denen das Log nicht reicht</div></div>
+        <div class="card"><div class="label">Nicht prüfbar</div><div class="value">${p.counts.unklar}</div><div class="sub">Log reicht nicht oder Rotation hätte gewartet</div></div>
         <div class="card"><div class="label">Kampfdauer</div><div class="value">${fmt.dur(p.duration)}</div><div class="sub">${p.deaths.length ? `gestorben bei ${p.deaths.map((x) => fmt.dur(x.t)).join(', ')}` : 'nicht gestorben'}</div></div>
       </div>
       <h2>Zeitleiste</h2>
@@ -288,7 +288,7 @@ export async function renderPlayer(view, code, fightId, playerId, params) {
     const nameOfRow = (i) => (i == null ? '' : `Zeile ${i + 1}`);
     const decisionTable = (list) => (list.length ? `<table class="decisions"><thead><tr><th class="num">Zeit</th><th>Gewirkt</th><th>Laut Rotation</th><th>Status</th><th>Zeile</th></tr></thead><tbody>
       ${list.map((d) => `<tr><td class="num">${fmt.time(d.t)}</td><td>${esc(d.cast)}${d.rankNote ? ` <span class="tag">${esc(d.rankNote)}</span>` : ''}</td>
-        <td>${d.status === 'ok' || d.status === 'außerhalb' ? '<span class="muted">–</span>' : d.expected ? esc(d.expected) : `<span class="muted small">${d.status === 'abweichung' ? esc(d.reason || 'Bedingung nicht erfüllt') : '?'}</span>`}</td>
+        <td>${d.status === 'ok' || d.status === 'außerhalb' ? '<span class="muted">–</span>' : d.expected ? esc(d.expected) : `<span class="muted small">${d.status === 'abweichung' ? esc(d.reason || 'Bedingung nicht erfüllt') : esc(d.reason || '?')}</span>`}</td>
         <td class="st-${d.status}">${{ ok: 'richtig', abweichung: 'Abweichung', unklar: 'nicht prüfbar', außerhalb: 'außerhalb' }[d.status]}${d.status === 'ok' && d.unsure ? ' <span class="muted small">(vermutlich)</span>' : ''}</td>
         <td class="muted small">${nameOfRow(d.row)}${d.offGcd ? ' · ohne GCD' : ''}${d.held?.length ? ` · ${esc(d.held.join(', '))} zurückgehalten` : ''}</td></tr>`).join('')}</tbody></table>` : '<p class="empty">Keine Einträge.</p>');
 
@@ -320,8 +320,8 @@ export async function renderPlayer(view, code, fightId, playerId, params) {
         <h3>Verbrauchsgüter</h3>
         ${p.consumables.length ? `<table><tbody>${p.consumables.map((c) => `<tr><td>${esc(c.name)}</td><td class="num">${c.count}×</td></tr>`).join('')}</tbody></table>` : '<p class="muted">Keine Tränke, Runen oder Ähnliches im Log.</p>'}
         <h3>So wird geprüft</h3>
-        <p class="muted small">Für jeden Cast wird die Prioritätsliste der Rotation von oben durchgegangen, mit dem Zustand aus dem Log zu diesem Zeitpunkt: Mana, Buffs und Stapel, DoTs auf dem Ziel, Zielanzahl, Restzeit des Kampfes und geschätzte Abklingzeiten. Die erste Zeile, die zutrifft, ist die „richtige“ Wahl. Bedingungen, die im Log nicht sichtbar sind (z. B. Treffer-Cap, Talente, Abstand zum Ziel), werden nicht als Fehler gewertet: Steht davor eine solche Zeile, gilt der Cast als „nicht prüfbar“. Tränke, Runen und Gegenstände sind nicht Teil des GCD-Abgleichs.</p>
-        <p class="muted small">Fähigkeiten ohne globale Abklingzeit (z. B. Heroischer Stoß, Spalten, Richturteil) werden getrennt geprüft: nur ob ihre eigene Bedingung zutraf. Große Abklingzeiten, die bereit waren, und Zauber, die schon einmal versäumt wurden, werden nicht bei jedem weiteren Cast erneut als Fehler gezählt. Sim-Einstellungen, die das Log nicht kennt, werden angenommen: kein Waffenwechsel, Nahkampfabstand, hinter dem Ziel, zugewiesener Fluch = der meistgewirkte Fluch, Talente = was im Kampf benutzt wurde.</p>`,
+        <p class="muted small">Für jeden Cast wird die Prioritätsliste der Rotation von oben durchgegangen, mit dem Zustand aus dem Log zu diesem Zeitpunkt: Mana, Buffs und Stapel, DoTs auf dem Ziel, Zielanzahl, Restzeit des Kampfes, Talente und Abklingzeiten aus den Spieldaten. Die erste Zeile, die zutrifft, ist die „richtige“ Wahl. Bedingungen, die im Log nicht sichtbar sind (z. B. Treffer-Cap, Abstand zum Ziel, Ausweichen des Gegners), werden nicht als Fehler gewertet: Steht davor eine solche Zeile, gilt der Cast als „nicht prüfbar“. Tränke, Runen und Gegenstände sind nicht Teil des GCD-Abgleichs.</p>
+        <p class="muted small">Fähigkeiten ohne globale Abklingzeit (z. B. Heroischer Stoß, Spalten, Richturteil) werden getrennt geprüft: nur ob ihre eigene Bedingung zutraf. Große Abklingzeiten, die bereit waren, und Zauber, die schon einmal versäumt wurden, werden nicht bei jedem weiteren Cast erneut als Fehler gezählt. Sim-Einstellungen, die das Log nicht kennt, werden angenommen: kein Waffenwechsel, Nahkampfabstand, hinter dem Ziel, zugewiesener Fluch = der meistgewirkte Fluch.</p>`,
     };
     const show = (name) => {
       view.querySelectorAll('#tabs button').forEach((b) => b.classList.toggle('active', b.dataset.tab === name));

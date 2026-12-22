@@ -91,6 +91,21 @@ export function buildTimeline({ events, buffEvents = [], enemyDebuffs = [], figh
     return m.get(key);
   };
 
+  // Buffs, die beim Pull schon aktiv waren (Elixiere, Essen, Talent-Buffs …), stehen nur im combatantinfo-Event.
+  const combatant = events.find((e) => e.type === 'combatantinfo' && e.sourceID === playerId) || null;
+  const pullAuras = [];
+  for (const a of combatant?.auras || []) {
+    if (!a.ability) continue;
+    if (a.name && !abilityNames.has(a.ability)) abilityNames.set(a.ability, a.name);
+    aura(a.ability).apply(0, a.stacks || 1);
+    pullAuras.push({ id: a.ability, name: nameOf(a.ability) || a.name || null });
+  }
+
+  // Kombopunkte nennt das Log nur bei Finishern (Stand davor). Dazwischen aus Gewinn und Verbrauch mitrechnen.
+  // Der Gewinn trägt denselben Zeitstempel wie der Cast und gilt deshalb erst kurz danach.
+  let combo = 0;
+  const setCombo = (t, amount) => { combo = Math.max(0, Math.min(5, amount)); resources.push({ t, type: 4, amount: combo, max: 5 }); };
+
   const all = [...events, ...buffEvents.filter((e) => e.sourceID !== playerId)].sort((a, b) => a.timestamp - b.timestamp);
 
   for (const e of all) {
@@ -100,15 +115,19 @@ export function buildTimeline({ events, buffEvents = [], enemyDebuffs = [], figh
 
     if (fromPlayer && e.resourceActor === 1 && Array.isArray(e.classResources)) {
       for (const r of e.classResources) {
+        if (r.type === 4) { setCombo(t, r.amount); if (e.type === 'cast' && r.cost) setCombo(t + 0.02, r.amount - r.cost); continue; }
         let amount = r.amount;
         let max = r.max;
         if (r.type === 1 && max >= 1000) { amount /= 10; max /= 10; } // Wut wird in Zehnteln geloggt
         resources.push({ t, type: r.type, amount, max });
       }
-      if (e.hitPoints != null && e.maxHitPoints) health.push({ t, pct: e.hitPoints / e.maxHitPoints });
+      if (e.hitPoints != null && e.maxHitPoints) health.push({ t, pct: e.hitPoints / e.maxHitPoints, amount: e.hitPoints });
     }
 
     switch (e.type) {
+      case 'resourcechange':
+        if (e.resourceChangeType === 4 && e.targetID === playerId) setCombo(t + 0.02, combo + (e.resourceChange || 0));
+        break;
       case 'begincast':
         if (fromPlayer) begins.set(id, e);
         break;
@@ -163,6 +182,7 @@ export function buildTimeline({ events, buffEvents = [], enemyDebuffs = [], figh
       default: break;
     }
   }
+  resources.sort((a, b) => a.t - b.t);
   for (const tr of auras.values()) tr.close(duration);
   for (const m of dots.values()) for (const tr of m.values()) tr.close(duration);
 
@@ -211,7 +231,7 @@ export function buildTimeline({ events, buffEvents = [], enemyDebuffs = [], figh
 
   return {
     duration, casts, auras, dots, auraByName, dotByName, targetAuras, resources, health, targetHp, hits,
-    damageTotal, damageByTarget, primaryTarget, abilityNames,
+    damageTotal, damageByTarget, primaryTarget, abilityNames, combatant, pullAuras,
   };
 }
 
