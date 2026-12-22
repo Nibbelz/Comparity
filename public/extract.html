@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <title>Comparity – Rotationen aus WoWSims auslesen</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body class="tool-page">
+  <main class="narrow">
+    <h1>Rotationen aus WoWSims auslesen</h1>
+    <p>Diese Seite lädt die Spec-Konfigurationen der lokalen WoWSims-Forever-Instanz (über den Proxy unter <code>/forever/</code>),
+      wandelt alle APL-Rotationen der Damage Dealer in JSON um und speichert sie in <code>data/local-rotations.json</code>.
+      Danach werden sie mit den GitHub-Quellen zusammengeführt.</p>
+    <button id="run" class="primary">Auslesen starten</button>
+    <pre id="log" class="log"></pre>
+    <p><a href="/">Zurück zur App</a></p>
+  </main>
+  <script type="module" src="/extract.js"></script>
+</body>
+</html>

@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Comparity</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%23c9a54a'/><path d='M9 22V10h5a4 4 0 010 8H9M18 22l5-12' stroke='%23141821' stroke-width='3' fill='none'/></svg>">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="top">
+    <a class="brand" href="#/">Comparity</a>
+    <nav>
+      <a href="#/" data-nav="bericht">Bericht</a>
+      <a href="#/vergleich" data-nav="vergleich">Vergleich <span id="cmp-count" class="pill" hidden></span></a>
+      <a href="#/rankings" data-nav="rankings">Top-Rankings</a>
+      <a href="#/spieler" data-nav="spieler">Spielersuche</a>
+      <a href="#/rotationen" data-nav="rotationen">Rotationen</a>
+    </nav>
+    <span id="status-dot" class="status-dot" title="Status"></span>
+  </header>
+  <div id="banner"></div>
+  <main id="view"></main>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

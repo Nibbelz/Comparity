@@ -1,0 +1,13 @@
+node_modules/
+# Zugangsdaten
+.env
+.env.*
+!.env.example
+# Persönliche und erzeugte Daten
+cache/
+data/library.json
+data/names.json
+.claude/
+# Gebaute Dateien (liegen im Release)
+dist/
+*.exe
