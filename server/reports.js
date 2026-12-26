@@ -9,7 +9,7 @@ import { buildTimeline } from './analysis/timeline.js';
 import { analyzePlayer, estimateCooldowns, pickRotation, detectOffGcd } from './analysis/analyze.js';
 import { loadNames, resolveNames } from './names.js';
 import { loadSpellData } from './spelldata.js';
-import { indexReportActors } from './characters.js';
+import { indexReportActors, indexRankedPlayers } from './characters.js';
 import { remember as rememberReport } from './library.js';
 
 const mem = new Map();
@@ -66,21 +66,23 @@ export function getRankings({ encounterId, className, specName, page = 1, diffic
     );
     const enc = d.worldData.encounter;
     const r = enc?.characterRankings || {};
+    const rankings = (r.rankings || []).map((x) => ({
+      name: x.name,
+      class: x.class,
+      spec: x.spec,
+      amount: x.amount,
+      duration: x.duration,
+      server: x.server?.name,
+      region: x.server?.region,
+      guild: x.guild?.name,
+      report: x.report ? { code: x.report.code, fightID: x.report.fightID } : null,
+      startTime: x.startTime,
+    }));
+    await indexRankedPlayers(rankings); // für die Spielersuche merken (ohne zusätzliche Abfrage)
     return {
       encounter: enc ? { id: enc.id, name: enc.name, zone: enc.zone } : null,
       hasMorePages: Boolean(r.hasMorePages),
-      rankings: (r.rankings || []).map((x) => ({
-        name: x.name,
-        class: x.class,
-        spec: x.spec,
-        amount: x.amount,
-        duration: x.duration,
-        server: x.server?.name,
-        region: x.server?.region,
-        guild: x.guild?.name,
-        report: x.report ? { code: x.report.code, fightID: x.report.fightID } : null,
-        startTime: x.startTime,
-      })),
+      rankings,
     };
   });
 }

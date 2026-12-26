@@ -5,7 +5,7 @@ import path from 'node:path';
 import { config, hasWclCredentials } from './config.js';
 import { rateLimit, apiInfo } from './wcl.js';
 import { listLibrary, removeFromLibrary, searchGuildReports } from './library.js';
-import { searchCharacters, bestLogs, indexGuild, indexReport, indexStats, FOREVER_SERVERS } from './characters.js';
+import { searchCharacters, bestLogs, indexGuild, indexReport, indexRankings, indexStats, FOREVER_SERVERS } from './characters.js';
 import { saveLocalRotations, buildMergedRotations, getRotations } from './rotations.js';
 import { fetchGithubSources } from './github.js';
 import { resolveNames } from './names.js';
@@ -154,6 +154,8 @@ route('POST', '/api/characters/index-report', async (req, url) => {
   if (!p) { const e = new Error('Kein gültiger Berichtslink.'); e.status = 400; throw e; }
   return { added: await indexReport(p.code), stats: await indexStats() };
 });
+
+route('POST', '/api/characters/index-rankings', async (req, url) => indexRankings(url.searchParams.get('encounter')));
 
 route('GET', '/api/library', async (req, url) => listLibrary(url.searchParams.get('q') || ''));
 route('DELETE', '/api/library/([A-Za-z0-9]{16})', async (req, url, m) => removeFromLibrary(m[1]));

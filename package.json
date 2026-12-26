@@ -1,6 +1,6 @@
 {
   "name": "comparity",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
   "description": "Vergleicht Spieler aus Warcraft-Logs-Berichten (WoW Forever) und prüft ihre Rotation gegen die WoWSims-APLs.",
   "type": "module",

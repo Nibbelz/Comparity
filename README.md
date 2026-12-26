@@ -45,7 +45,9 @@ Die Rotationen sind enthalten. Aktualisieren: WoWSims starten und in der App unt
   Datum und Bossen; durchsuchbar nach Titel, Gilde, Uploader, Boss oder Datum (`data/library.json`). Abgeschlossene
   Berichte liegen unter `cache/reports/` und werden beim erneuten Öffnen nicht neu geladen („Neu laden“ erzwingt es).
   Zusätzlich lassen sich bei Warcraft Logs die Berichte einer Gilde suchen.
-- **Spielersuche**: Charakter per Name, WCL-Charakterlink oder ID finden. Pro Boss (Hyjal, Barrow Deeps) steht
+- **Spielersuche**: Charakter per Name, WCL-Charakterlink oder ID finden. Neue Spieler findet Warcraft Logs nur mit
+  vollständigem Vor- und Nachnamen; bei bekannten Spielern (aus geöffneten Berichten, Ranglisten und übernommenen Gilden)
+  reicht ein Teil. „Spieler aus Ranglisten laden“ nimmt je Klick bis zu 100 Spieler pro Klasse auf (etwa 10 Ranking-Punkte). Pro Boss (Hyjal, Barrow Deeps) steht
   der beste Log mit DPS und Parse, **getrennt nach Spezialisierung** (z. B. Destruction und Affliction einzeln).
   „Besten Log zum Vergleich“ holt ihn für den gewählten Boss in die Vergleichsliste; Boss und Spec werden aus der
   Vergleichsliste vorausgewählt. Der Vergleich warnt, wenn auf demselben Boss verschiedene Specs nebeneinanderstehen.

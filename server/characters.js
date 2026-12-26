@@ -49,18 +49,22 @@ function scheduleSave() {
   }, 500);
 }
 
-const nameKey = (c) => `n:${String(c.name).toLowerCase()}|${String(c.server || '').toLowerCase()}`;
+const plainKey = (c) => `n:${String(c.name).toLowerCase()}|${String(c.server || '').toLowerCase()}`;
+const nameKey = (c) => plainKey(c) + (c.region ? `|${c.region}` : '');
 const keyOf = (c) => (c.id ? c.id : nameKey(c));
 
 async function remember(list) {
   const idx = await loadIndex();
+  const known = new Set([...idx.values()].filter((c) => c.id || c.region).map(plainKey));
   let added = 0;
   for (const c of list) {
     if (!c?.name) continue;
+    // Berichte nennen keine Region: genauer bekannte Spieler nicht noch einmal ohne Region eintragen
+    if (!c.id && !c.region && known.has(plainKey(c))) continue;
     const k = keyOf(c);
-    const byName = idx.get(nameKey(c));
-    const old = idx.get(k) || (c.id ? byName : undefined);
-    if (c.id && byName) idx.delete(nameKey(c)); // jetzt mit ID bekannt
+    const old = idx.get(k) || idx.get(nameKey(c)) || idx.get(plainKey(c));
+    if (c.id || c.region) known.add(plainKey(c));
+    for (const other of [nameKey(c), plainKey(c)]) if (other !== k) idx.delete(other); // jetzt genauer bekannt
     if (!old) added++;
     idx.set(k, { ...old, ...Object.fromEntries(Object.entries(c).filter(([, v]) => v != null)) });
   }
@@ -88,6 +92,40 @@ export async function indexReport(code) {
   return indexReportActors(await getReport(code));
 }
 
+// ---- Spieler aus Ranglisten: eine Seite je Klasse, nur auf Knopfdruck (kostet etwa 10 der 250 Datenbank-Punkte pro Stunde)
+
+const DPS_CLASSES = ['Druid', 'Hunter', 'Mage', 'Paladin', 'Priest', 'Rogue', 'Shaman', 'Warlock', 'Warrior'];
+const PAGES_FILE = path.join(config.cacheDir, 'ranking-pages.json');
+
+/** Spieler einer Ranglistenseite merken. Einträge: { name, class, server, region, guild } */
+export function indexRankedPlayers(list) {
+  return remember(list.filter((x) => x.name && x.name !== 'Anonymous' && x.server && x.region)
+    .map((x) => ({ name: x.name, className: x.class, server: x.server, region: String(x.region).toUpperCase(), guild: x.guild })));
+}
+
+/** Nächste Ranglistenseite aller Klassen für einen Boss aufnehmen. */
+export async function indexRankings(encounterId) {
+  const enc = Number(encounterId);
+  if (!Number.isInteger(enc) || enc <= 0) throw Object.assign(new Error('Bitte einen Boss wählen.'), { status: 400 });
+  let pages = {};
+  try { pages = JSON.parse(await fs.readFile(PAGES_FILE, 'utf8')); } catch { /* noch nichts geladen */ }
+  const page = pages[enc] || 1;
+  const d = await gql(
+    `query($e: Int!, $p: Int!) { worldData { encounter(id: $e) { ${DPS_CLASSES.map((c) => `${c}: characterRankings(className: "${c}", metric: dps, page: $p)`).join(' ')} } } }`,
+    { e: enc, p: page },
+  );
+  const lists = Object.values(d.worldData.encounter || {}).filter(Boolean);
+  if (!lists.some((l) => l.rankings)) throw Object.assign(new Error('Für diesen Boss gibt es keine Ranglisten.'), { status: 404 });
+  const players = lists.flatMap((l) => l.rankings || [])
+    .map((x) => ({ name: x.name, class: x.class, server: x.server?.name, region: x.server?.region, guild: x.guild?.name }));
+  const added = await indexRankedPlayers(players);
+  const more = lists.some((l) => l.hasMorePages);
+  pages[enc] = more ? page + 1 : 1; // am Ende wieder von vorn, Ranglisten ändern sich
+  await fs.mkdir(config.cacheDir, { recursive: true });
+  await fs.writeFile(PAGES_FILE, JSON.stringify(pages));
+  return { added, loaded: players.length, page, more, stats: await indexStats() };
+}
+
 /** Gildenmitglieder eines Charakters in die Liste aufnehmen (bis 500 Mitglieder). */
 async function indexGuildsOf(characterId) {
   const d = await gql(`query($id: Int!) { characterData { character(id: $id) { guilds { id name } } } }`, { id: characterId });
@@ -112,7 +150,50 @@ async function indexGuildsOf(characterId) {
 
 // ------------------------------------------------------------------ Suche
 
-const norm = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]/g, '');
+const LETTERS = { ø: 'o', æ: 'ae', œ: 'oe', ß: 'ss', đ: 'd', ð: 'd', ł: 'l', þ: 'th' };
+const norm = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+  .replace(/[øæœßđðłþ]/g, (c) => LETTERS[c]).replace(/[^\p{L}\p{N}]/gu, '');
+
+const SERVER_WORDS = new Set(['normal', 'pvp', 'roleplay', 'rp']);
+const REGION_WORDS = new Set(['eu', 'us', 'kr', 'tw', 'cn']);
+
+/**
+ * Mögliche Schreibweisen einer Eingabe. Forever-Namen bestehen aus Vor- und Nachname mit Leerzeichen:
+ * „Cherry-Flavor“, „CherryFlavor“ und „Cherry Flavor-Normal“ werden zu „Cherry Flavor“.
+ */
+export function nameVariants(q) {
+  const raw = String(q || '').normalize('NFC').trim();
+  const words = raw.split(/[^\p{L}\p{N}']+/u).filter(Boolean);
+  const isSuffix = (w) => SERVER_WORDS.has(w.toLowerCase()) || REGION_WORDS.has(w.toLowerCase());
+  const build = (list) => {
+    const name = [...list];
+    const tail = [];
+    // Server und Region nur abtrennen, wenn davor noch Vor- und Nachname stehen
+    while (name.length > 2 && isSuffix(name.at(-1))) tail.unshift(name.pop().toLowerCase());
+    const srv = tail.filter((w) => SERVER_WORDS.has(w)).map((w) => (w === 'rp' ? 'roleplay' : w));
+    return {
+      name: name.join(' '),
+      server: srv.length ? [...new Set(srv)].sort().reverse().join('-') : null,
+      region: tail.find((w) => REGION_WORDS.has(w))?.toUpperCase() || null,
+    };
+  };
+  const camel = words.flatMap((w) => (isSuffix(w) ? [w] : w.replace(/(\p{Ll})(\p{Lu})/gu, '$1 $2').split(' ')));
+  const out = [];
+  for (const v of [build(words), build(camel)]) if (v.name && !out.some((x) => x.name === v.name)) out.push(v);
+  return out;
+}
+
+/** Wie gut passt ein bekannter Charakter? 3 = genau, 2 = Wortanfang, 1 = enthalten, 0 = nicht. Unbekannte Region zählt als passend. */
+export function matchScore(c, { name, region, server }) {
+  const n = norm(name);
+  if (!n) return 0;
+  if (region && c.region && c.region !== region) return 0;
+  if (server && norm(c.server) !== norm(server)) return 0;
+  const cn = norm(c.name);
+  if (cn === n) return 3;
+  if (cn.startsWith(n) || String(c.name).split(' ').some((w) => norm(w).startsWith(n))) return 2;
+  return cn.includes(n) ? 1 : 0;
+}
 
 /** WCL-Charakterlink erkennen: …/character/id/123 oder …/character/eu/normal/name */
 function parseCharacterUrl(q) {
@@ -133,21 +214,30 @@ async function characterById(id) {
   return entry;
 }
 
-/** Direkte Abfrage per Name auf allen Forever-Servern (klappt nur auf dem Forever-Endpunkt). */
-async function lookupByName(name, region, serverSlug) {
-  const servers = FOREVER_SERVERS.filter((s) => (!region || s.region === region) && (!serverSlug || s.slug === serverSlug));
-  if (!servers.length) return [];
-  const fields = 'id name classID server { name region { slug } }';
-  const q = `query($n: String!) { characterData { ${servers.map((s, i) => `c${i}: character(name: $n, serverSlug: "${s.slug}", serverRegion: "${s.region}") { ${fields} }`).join(' ')} } }`;
-  try {
-    const d = await gql(q, { n: name });
-    const found = Object.values(d.characterData || {}).filter(Boolean)
-      .map((c) => ({ id: c.id, name: c.name, className: WCL_CLASSES[c.classID], server: c.server?.name, region: c.server?.region?.slug }));
-    await remember(found);
-    return found;
-  } catch {
-    return [];
-  }
+/**
+ * Charaktere per vollständigem Namen abfragen, gebündelt für mehrere Namen. Ohne Region/Server auf allen Forever-Servern.
+ * Rückgabe: je Eintrag eine Liste gefundener Charaktere. Fehler werden weitergegeben, damit ein Limit nicht wie „nicht gefunden“ aussieht.
+ */
+async function lookupNames(items) {
+  const jobs = items.flatMap((it, i) => FOREVER_SERVERS
+    .filter((s) => (!it.region || s.region === it.region) && (!it.server || norm(s.slug) === norm(it.server)))
+    .map((s) => ({ i, name: it.name, s })));
+  const found = items.map(() => []);
+  const chunks = [];
+  for (let k = 0; k < jobs.length; k += 200) chunks.push(jobs.slice(k, k + 200));
+  await Promise.all(chunks.map(async (chunk) => {
+    const names = [...new Set(chunk.map((j) => j.name))];
+    const d = await gql(
+      `query(${names.map((_, k) => `$n${k}: String!`).join(', ')}) { characterData { ${chunk.map((j, k) => `c${k}: character(name: $n${names.indexOf(j.name)}, serverSlug: "${j.s.slug}", serverRegion: "${j.s.region}") { id name classID server { name region { slug } } }`).join(' ')} } }`,
+      Object.fromEntries(names.map((n, k) => ['n' + k, n])),
+    );
+    chunk.forEach((j, k) => {
+      const c = d.characterData?.['c' + k];
+      if (c) found[j.i].push({ id: c.id, name: c.name, className: WCL_CLASSES[c.classID], server: c.server?.name, region: c.server?.region?.slug });
+    });
+  }));
+  await remember(found.flat());
+  return found;
 }
 
 export async function indexStats() {
@@ -155,55 +245,57 @@ export async function indexStats() {
   return { characters: idx.size, reports: indexedReports.size, guilds: indexedGuilds.size };
 }
 
+const MAX_RESULTS = 50;
+
 /**
  * Sucht Charaktere. q = Name (auch Teil), Charakter-ID oder WCL-Charakterlink.
- * Rückgabe: { results: [...], stats }
+ * Rückgabe: { results, more, unresolved, warning, stats }
+ *   more: weitere Treffer über der Anzeigegrenze · unresolved: nur aus Berichten bekannte Namen ohne Charakterseite
+ *   warning: Warcraft Logs war nicht abfragbar, die Liste ist evtl. unvollständig
  */
 export async function searchCharacters({ q, region, server }) {
   q = String(q || '').trim();
-  if (!q) return { results: [], stats: await indexStats() };
+  const empty = async (results = []) => ({ results, more: 0, unresolved: [], warning: null, stats: await indexStats() });
+  if (!q) return empty();
   const url = parseCharacterUrl(q);
   if (url?.id) {
     const c = await characterById(url.id);
-    return { results: c ? [c] : [], stats: await indexStats() };
+    return empty(c ? [c] : []);
   }
-  const name = url?.name || q;
-  region = url?.region || region || null;
-  server = url?.server || server || null;
+  const variants = (url ? [{ name: url.name, region: url.region, server: url.server }] : nameVariants(q))
+    .map((v) => ({ name: v.name, region: v.region || region || null, server: v.server || server || null }));
+  if (!variants.length) return empty();
 
   const idx = await loadIndex();
-  const n = norm(name);
-  const match = (c) => {
-    if (region && c.region !== region) return 0;
-    if (server && norm(c.server) !== norm(server)) return 0;
-    const cn = norm(c.name);
-    if (cn === n) return 3;
-    if (cn.startsWith(n)) return 2;
-    if (cn.includes(n)) return 1;
-    return 0;
-  };
-  let results = [...idx.values()].map((c) => [match(c), c]).filter(([s]) => s > 0);
+  const hits = [...idx.values()].map((c) => [Math.max(...variants.map((v) => matchScore(c, v))), c]).filter(([s]) => s > 0)
+    .sort((a, b) => b[0] - a[0] || a[1].name.localeCompare(b[1].name));
+  const shown = hits.slice(0, MAX_RESULTS).map(([, c]) => c);
+  const pending = shown.filter((c) => !c.id);
 
-  // Nichts exakt gefunden: direkt bei Warcraft Logs nachfragen
-  if (!results.some(([s]) => s === 3) && name.length >= 3) {
-    const serverSlug = server ? FOREVER_SERVERS.find((s) => norm(s.name) === norm(server) || s.slug === server)?.slug : null;
-    for (const c of await lookupByName(name, region, serverSlug)) {
-      if (!results.some(([, x]) => x.id === c.id)) results.push([3, c]);
-    }
-  }
-  results.sort((a, b) => b[0] - a[0] || a[1].name.localeCompare(b[1].name));
-  results = results.slice(0, 50);
+  // Vollständige Namen immer auch direkt bei Warcraft Logs abfragen; Treffer ohne ID dort nachschlagen
+  const direct = variants.filter((v) => v.name.includes(' '));
+  let found = null;
+  let error = null;
+  try {
+    found = await lookupNames([...direct, ...pending.map((c) => ({ name: c.name, server: c.server, region: c.region || variants[0].region }))]);
+  } catch (e) { error = e; }
 
-  // Treffer aus Berichten kennen nur Name und Server: Charakter-ID nachschlagen (die ersten 8)
-  const out = [];
-  let resolved = 0;
-  for (const [, c] of results) {
-    if (c.id) { out.push(c); continue; }
-    if (resolved++ >= 8) continue;
-    const slug = FOREVER_SERVERS.find((x) => norm(x.name) === norm(c.server))?.slug;
-    for (const f of await lookupByName(c.name, null, slug)) if (!out.some((x) => x.id === f.id)) out.push(f);
+  const out = new Map();
+  const add = (c) => { if (!out.has(c.id)) out.set(c.id, c); };
+  const unresolved = [];
+  found?.slice(0, direct.length).flat().forEach(add);
+  for (const c of shown) {
+    if (c.id) { add(c); continue; }
+    if (!found) continue;
+    const list = found[direct.length + pending.indexOf(c)];
+    if (list.length) list.forEach(add); else if (!unresolved.includes(c.name)) unresolved.push(c.name);
   }
-  return { results: out, stats: await indexStats() };
+  if (error) {
+    const msg = error.status ? error.message : 'Warcraft Logs ist gerade nicht erreichbar. Bitte Internetverbindung prüfen und erneut versuchen.';
+    if (!out.size) throw Object.assign(new Error(msg), { status: error.status || 502 });
+    error = `${msg} Angezeigt werden nur bereits bekannte Spieler.`;
+  }
+  return { results: [...out.values()], more: hits.length - shown.length, unresolved, warning: error, stats: await indexStats() };
 }
 
 /** Gilde(n) eines Charakters indizieren (für die Schaltfläche „Gilde übernehmen“). */

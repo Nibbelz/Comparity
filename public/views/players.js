@@ -26,17 +26,21 @@ export async function renderPlayerSearch(view, params) {
   view.innerHTML = `
     <h1>Spielersuche</h1>
     <p class="muted">Charakter suchen, dann pro Boss den besten Log analysieren oder zum Vergleich hinzufügen.
-      Gesucht wird per Name (auch Teil des Namens), per Warcraft-Logs-Charakterlink oder Charakter-ID.</p>
+      Neue Spieler findet die Suche nur mit <b>vollständigem Namen</b> (Vor- und Nachname, z. B. „Cherry Flavor“).
+      Bei bereits bekannten Spielern reicht ein Teil des Namens. Charakterlink und Charakter-ID gehen auch.</p>
     <form id="f" class="row">
-      <input id="q" placeholder="Name, Link oder ID" value="${esc(q)}" style="min-width:320px" required autofocus>
+      <input id="q" placeholder="Vor- und Nachname, Link oder ID" value="${esc(q)}" style="min-width:320px" required autofocus>
       <select id="region"><option value="">Alle Regionen</option>${REGIONS.map((r) => `<option ${r === region ? 'selected' : ''}>${r}</option>`).join('')}</select>
       <button class="primary">Suchen</button>
     </form>
     <div id="out"></div>
-    <details class="panel" style="margin-top:24px"><summary>Spieler fehlt? So findet die Suche mehr Charaktere</summary>
+    <details id="more" class="panel" style="margin-top:24px"><summary>Spieler fehlt? So findet die Suche mehr Charaktere</summary>
       <p class="small muted">Warcraft Logs bietet über die API keine freie Namenssuche. Die App merkt sich deshalb alle Spieler aus
-        Berichten, die du hier öffnest, aus Berichten, in denen gesuchte Spieler ihre besten Logs haben, und aus Gilden, die du übernimmst.
-        Nach dem Opt-in unter forever.warcraftlogs.com/profile findet die Suche Charaktere auch direkt per exaktem Namen.</p>
+        Berichten und Ranglisten, die du hier öffnest, und aus Gilden, die du übernimmst. Diese findest du auch mit einem Teil des Namens.
+        Alle anderen findet sie nur mit vollständigem Namen (dafür ist das Opt-in unter forever.warcraftlogs.com/profile nötig).</p>
+      <form id="addrank" class="row"><select id="rankboss" required><option value="">Lade Bosse …</option></select>
+        <button class="ghost">Spieler aus Ranglisten laden</button><span id="rankmsg" class="small muted"></span></form>
+      <p class="small muted">Lädt bis zu 100 Spieler je Klasse, jeder weitere Klick die nächsten. Kostet etwa 10 der 250 Ranking-Punkte pro Stunde.</p>
       <form id="addrep" class="row"><input id="rep" placeholder="Berichtslink, um dessen Spieler aufzunehmen" style="min-width:420px">
         <button class="ghost">Spieler aufnehmen</button><span id="repmsg" class="small muted"></span></form>
       <p class="small muted" id="stats"></p>
@@ -59,6 +63,24 @@ export async function renderPlayerSearch(view, params) {
       showStats(r.stats);
     } catch (e) { msg.textContent = e.message; }
   });
+  api('/api/zones').then((z) => {
+    // Gleichnamige Zwillingszonen haben keine Ranglisten
+    view.querySelector('#rankboss').innerHTML = z.featured.filter((x) => !/\(Zone \d+\)$/.test(x.name))
+      .map((x) => `<optgroup label="${esc(x.name)}">${x.encounters.map((e) => `<option value="${e.id}">${esc(e.name)}</option>`).join('')}</optgroup>`).join('');
+  }).catch((e) => { const m = view.querySelector('#rankmsg'); if (m) m.textContent = e.message; });
+  view.querySelector('#addrank').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const msg = view.querySelector('#rankmsg');
+    const btn = ev.target.querySelector('button');
+    btn.disabled = true;
+    msg.textContent = 'Lade …';
+    try {
+      const r = await api(`/api/characters/index-rankings?encounter=${encodeURIComponent(view.querySelector('#rankboss').value)}`, { method: 'POST' });
+      msg.textContent = `Seite ${r.page}: ${fmt.num(r.loaded)} Spieler geladen, ${fmt.num(r.added)} davon neu.${r.more ? '' : ' Das war die letzte Seite.'}`;
+      showStats(r.stats);
+    } catch (e) { msg.textContent = e.message; }
+    btn.disabled = false;
+  });
   const showStats = (s) => { view.querySelector('#stats').textContent = `Bekannte Charaktere: ${fmt.num(s.characters)}`; };
   api('/api/characters/servers').then((d) => showStats(d.stats)).catch(() => {});
 
@@ -68,15 +90,22 @@ export async function renderPlayerSearch(view, params) {
   try {
     const d = await api(`/api/characters/search?${new URLSearchParams({ q, ...(region ? { region } : {}) })}`);
     showStats(d.stats);
+    const names = d.unresolved || [];
+    const unresolved = names.length ? `<p class="small muted">Aus Berichten bekannt, aber ohne Charakterseite bei Warcraft Logs: ${names.slice(0, 10).map(esc).join(', ')}${names.length > 10 ? ` und ${names.length - 10} weitere` : ''}</p>` : '';
     if (!d.results.length) {
-      out.innerHTML = `<p class="empty">Kein Charakter „${esc(q)}“ gefunden. Öffne einen Bericht, in dem er mitspielt, oder füge unten den Berichtslink ein.
-        Mit einem Charakterlink von Warcraft Logs (…/character/id/12345) klappt es immer.</p>`;
+      const single = !/[\s\-_]/.test(q);
+      out.innerHTML = `<p class="empty">Kein Charakter „${esc(q)}“ gefunden.
+        ${single ? '<b>Bitte den vollständigen Namen eingeben</b> (Vor- und Nachname): Warcraft Logs findet neue Spieler nicht über einen Teil des Namens.'
+    : 'Neue Spieler findet Warcraft Logs nur, wenn Vor- und Nachname genau stimmen, auch Sonderzeichen wie ø oder é.'}
+        ${region ? 'Vielleicht spielt er in einer anderen Region: „Alle Regionen“ wählen.' : ''}
+        Ein Charakterlink von Warcraft Logs (…/character/id/12345) geht auch. Unten kannst du Spieler aus Ranglisten oder Berichten aufnehmen.</p>${unresolved}`;
+      view.querySelector('#more').open = true;
       return;
     }
-    if (d.results.length === 1) { location.replace(charHref(d.results[0].id, params.get('boss'))); return; }
-    out.innerHTML = `<h2>${d.results.length} Treffer</h2><div class="panel" style="padding:0"><table><tbody>
+    if (d.results.length === 1 && !d.warning && !d.more && !names.length) { location.replace(charHref(d.results[0].id, params.get('boss'))); return; }
+    out.innerHTML = `${d.warning ? `<div class="banner">${esc(d.warning)}</div>` : ''}<h2>${d.results.length} Treffer</h2><div class="panel" style="padding:0"><table><tbody>
       ${d.results.map((c) => `<tr class="clickable" data-id="${c.id}"><td>${charLine(c)}</td><td class="num"><a href="${charHref(c.id, params.get('boss'))}">öffnen →</a></td></tr>`).join('')}
-      </tbody></table></div>`;
+      </tbody></table></div>${d.more ? `<p class="small muted">${fmt.num(d.more)} weitere Treffer. Gib mehr vom Namen ein, um sie einzugrenzen.</p>` : ''}${unresolved}`;
     out.querySelectorAll('tr[data-id]').forEach((tr) => tr.addEventListener('click', () => { location.hash = charHref(tr.dataset.id, params.get('boss')); }));
   } catch (e) {
     out.innerHTML = errorBox(e);
